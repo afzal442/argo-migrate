@@ -14,6 +14,11 @@
 # Usage:
 #   ./scan_manifests.sh <path-to-repo-or-dump> [output-report.md]
 #
+# Env:
+#   ARGOCD_VERSION  version of the source Argo CD (e.g. v3.6.0). Only used to tell
+#                   what an unset resourceTrackingMethod means: annotation on
+#                   v3+, label before.
+#
 # Requires: bash 3.2+, awk, grep, sed, find (all standard on Linux/macOS).
 
 set -u
@@ -110,12 +115,16 @@ first_value() {  # $1 = file, $2 = key regex (no colon)
     | sed -E 's/[[:space:]]+#.*$//'
 }
 
-# name/server found in the first block after a "destination:" line.
+# name/server of the object's own destination: the LEAST indented "destination:"
+# block. Inline helm values may hold other, deeper ones that come first.
 dest_field() {  # $1 = file, $2 = "name" or "server"
   awk -v key="$2" '
-    /destination:/ { found=1; next }
-    found && $0 ~ "^[[:space:]]*"key":" { sub(/^[[:space:]]*/,""); print; exit }
-    found && /^[a-zA-Z]/ { exit }   # left the destination block
+    /^[[:space:]]*$/ { next }
+    { match($0, /^ */); ind = RLENGTH }
+    in_block && ind <= base { in_block = 0 }
+    in_block && $0 ~ "^ *"key":" { v = $0; sub(/^ */, "", v); val = v }
+    /^ *destination:[[:space:]]*(#.*)?$/ && (!seen || ind < base) { seen = 1; in_block = 1; base = ind; val = "" }
+    END { if (val != "") print val }
   ' "$1" | sed -E "s/^$2:[[:space:]]*//" | tr -d '"'"'"''
 }
 
@@ -238,9 +247,19 @@ while IFS='|' read -r docfile srcfile; do
       if [ "$cm_name" = "argocd-cm" ]; then
         n_cm=$((n_cm + 1))
         method=$(first_value "$docfile" "application.resourceTrackingMethod")
-        method="${method:-label (default)}"
+        if [ -z "$method" ]; then
+          case "${ARGOCD_VERSION:-}" in
+            v[12].*)               method="label (default on $ARGOCD_VERSION)" ;;
+            v[3-9].*|v[1-9][0-9]*) method="annotation (default on $ARGOCD_VERSION)" ;;
+            *)                     method="unset" ;;
+          esac
+        fi
         flag="✅ OK"
-        case "$method" in *annotation*) ;; *) flag="⚠️  needs update to \`annotation\`" ;; esac
+        case "$method" in
+          annotation*) ;;
+          unset) flag="⚠️  the default is \`annotation\` on Argo CD v3+ (nothing to do) but \`label\` before v3 (set it to \`annotation\`)" ;;
+          *) flag="⚠️  needs update to \`annotation\`" ;;
+        esac
         CM_SECTION+="- \`$srcfile\`: \`application.resourceTrackingMethod\` = \`$method\` — $flag"$'\n'
       fi
       ;;
@@ -259,7 +278,7 @@ done < "$MAP_FILE"
   echo "## Resource tracking method"
   echo
   if [ "$n_cm" -eq 0 ]; then
-    echo "- No \`argocd-cm\` ConfigMap found in scanned files. If it exists only in the live cluster (not in Git), check it directly: \`kubectl get cm argocd-cm -n argocd -o jsonpath='{.data.application\\.resourceTrackingMethod}'\`. **Default is \`label\`** if unset — must be changed to \`annotation\` on the *original* instance before cutover to avoid false OutOfSync diffs."
+    echo "- No \`argocd-cm\` ConfigMap found in scanned files. If it exists only in the live cluster (not in Git), check it directly: \`kubectl get cm argocd-cm -n argocd -o jsonpath='{.data.application\\.resourceTrackingMethod}'\`. If unset, the default is \`annotation\` on Argo CD v3+ and \`label\` before v3. \`label\` must be changed to \`annotation\` on the *original* instance before cutover to avoid false OutOfSync diffs."
     echo
   else
     printf '%s\n' "$CM_SECTION"
