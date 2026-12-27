@@ -28,6 +28,7 @@ Keep both in the same directory.
 | `akuity` CLI | everything on the Akuity side |
 | `jq`, `yq` ([mikefarah](https://github.com/mikefarah/yq) v4) | rewriting manifests |
 | `argocd` CLI | *optional*: per-app sync/health detail on the new instance |
+| `git`, `helm` | *optional*: rendering App-of-Apps parents to check where their children land |
 
 You also need:
 
@@ -82,7 +83,9 @@ cluster names and kube-contexts all come from you.
 | f. Mapping | for each distinct source destination, asks which Akuity cluster it becomes and that cluster's kube-context, then asks you to confirm the whole mapping |
 | g. Declarative Management | reminds you to enable it (Settings → General → Control Plane Cluster) if anything stays on `in-cluster` |
 
-It optionally checks `argocd` CLI access and whether your account has a role.
+It optionally checks that the `argocd` CLI is logged in to the new instance and that your
+account has a role. Without a login the script falls back to asking you to confirm each app
+in the UI.
 
 ### 2. `scan`
 
@@ -93,9 +96,9 @@ destination mapping worksheet.
 
 ### 3. `tracking`
 
-Reads `application.resourceTrackingMethod` from the **source** `argocd-cm`. If it is not
-`annotation` (unset means `label`), it offers to patch it and restart the server and
-application controller. Label tracking causes false OutOfSync diffs once Akuity's copy of an
+Reads `application.resourceTrackingMethod` from the **source** `argocd-cm`. When it is unset,
+the default depends on the source version: `annotation` on Argo CD v3+, `label` before. If the
+source tracks by label, it offers to patch it and restart the server and application controller. Label tracking causes false OutOfSync diffs once Akuity's copy of an
 app takes over.
 
 ### 4. `connect`
@@ -114,7 +117,7 @@ anything is applied, plus `prepare-notes.md` listing what needs a human.
 | Object | Change |
 |---|---|
 | Application deploying workloads | `in-cluster` → the mapped Akuity cluster (`destination.name`) |
-| App-of-Apps parent | stays on `in-cluster`, namespace `argocd`; `CreateNamespace=true` removed (the control plane cannot create namespaces). Flags inline values that still point **children** at `in-cluster` |
+| App-of-Apps parent | stays on `in-cluster`, namespace `argocd`; `CreateNamespace=true` removed (the control plane cannot create namespaces). Flags inline values that still point **children** at `in-cluster`, then renders the parent from Git and flags every child that would land on the control plane |
 | ApplicationSet | template destination remapped; flags templated destinations, `clusters` generators with no selector, generators that may need a delegate, and secret references |
 | ApplicationSet-generated app | skipped, since it moves with its ApplicationSet |
 | AppProject | destinations remapped; keeps `in-cluster`/`argocd` only if the project owns parents or ApplicationSets |
@@ -123,26 +126,51 @@ Runtime fields (`status`, `uid`, `resourceVersion`, `managedFields`, last-applie
 For each `in-cluster` Application you are asked whether it deploys real workloads or is an
 App-of-Apps parent. The answer is saved in `roles.tsv`.
 
+**App-of-Apps children.** A chart often hardcodes `https://kubernetes.default.svc` as the
+default child destination. On Akuity that is the control plane, and a self-healing parent
+rewrites its children within seconds of being applied, undoing their migration. Fix each
+flagged parent in `manifests/Application/<parent>.yaml`, usually by overriding the
+destination in its Helm values. For example, for `argocd-example-apps/apps`:
+
+```yaml
+spec:
+  source:
+    helm:
+      valuesObject:
+        config:
+          spec:
+            destination:
+              server: http://cluster-<akuity-cluster>:8001
+```
+
+Re-running `prepare` overwrites manual edits.
+
 ### 6. `migrate-app <name>`
 
 Moves **one** Application:
 
-1. Applies its AppProject first, if that has not been applied yet.
-2. Applies the app with `akuity argocd apply`, **never with `--prune`**.
-3. Waits for `Synced`/`Healthy` (bounded) and **stops** if it does not get there. The
+1. For an App-of-Apps parent, renders it and **refuses to continue** if any child would land
+   on the control plane. If it cannot be rendered here (private repo, multiple sources,
+   plugin…), asks you to confirm you have checked.
+2. Applies its AppProject first, if that has not been applied yet.
+3. Applies the app with `akuity argocd apply`, **never with `--prune`**.
+4. Waits for `Synced`/`Healthy` (bounded) and **stops** if it does not get there. The
    source copy is untouched at that point.
-4. Records the app's live resources.
-5. Removes `resources-finalizer.argocd.argoproj.io` if present, then deletes the app from the
+5. Records the app's live resources.
+6. If a source App-of-Apps parent auto-syncs, offers to pause it, because it would re-create
+   the app after the delete. If you decline, the app is left on the source. The original
+   policy is saved in `paused.tsv` and kept in the manifest applied to Akuity.
+7. Removes `resources-finalizer.argocd.argoproj.io` if present, then deletes the app from the
    source. With the finalizer gone, the delete cannot cascade to live resources.
-6. Checks that every recorded resource still exists on the cluster.
+8. Checks that every recorded resource still exists on the cluster.
 
-It refuses ApplicationSet-owned apps, and warns if a source App-of-Apps parent may
-re-create the app after it is deleted. Disable auto-sync on that parent first.
+It refuses ApplicationSet-owned apps.
 
 ### 7. `migrate-appset <name>` and `retire-appset <name>`
 
 `migrate-appset` applies one ApplicationSet to the new instance and waits for its generated
-apps. `retire-appset` then removes it from the source in the only safe order:
+apps. `retire-appset` then pauses an auto-syncing source parent, as above, and removes the
+ApplicationSet from the source in the only safe order:
 
 1. Delete the ApplicationSet with `--cascade=orphan`, so its Applications survive.
 2. Remove the finalizer from each generated Application.
@@ -179,6 +207,7 @@ Everything is kept in `./akuity-migration/` (override with `MIGRATION_DIR`):
 | `mapping.tsv` | `source-destination <TAB> akuity-cluster <TAB> kube-context` |
 | `roles.tsv` | `app <TAB> parent\|workload` |
 | `applied.log` | objects already applied to the new instance |
+| `paused.tsv` | source parents paused by the script, with their original auto-sync policy |
 | `source/` | JSON snapshot of the source objects |
 | `manifests/` | the migrated manifests to review and apply |
 | `prepare-notes.md` | items needing manual attention |
@@ -204,10 +233,11 @@ Re-running a phase reuses this state. Delete the directory to start a fresh migr
 # against a live cluster
 kubectl get applications,applicationsets,appprojects -A -o yaml > dump.yaml
 kubectl get cm argocd-cm -n argocd -o yaml >> dump.yaml
-./scan_manifests.sh dump.yaml
+ARGOCD_VERSION=v3.6.0 ./scan_manifests.sh dump.yaml   # version is optional, see below
 ```
 
-Pure bash/awk, no other dependencies. It handles both multi-document YAML files and
+`ARGOCD_VERSION` tells the scanner what an unset tracking method means (`annotation` on v3+,
+`label` before). Pure bash/awk, no other dependencies. It handles both multi-document YAML files and
 `kubectl` `kind: List` dumps. Its App-of-Apps guesses are heuristics, so confirm them
 before editing anything.
 
@@ -221,11 +251,19 @@ before editing anything.
 | app stuck in `ComparisonError`, unknown cluster | `destination.name` does not exactly match a name in `akuity argocd cluster list` |
 | `application destination ... is not permitted in project` | the AppProject is missing that cluster: re-run `prepare` and apply the project |
 | parent fails: `namespace auto creation failed ... cannot get resource "namespaces"` | `CreateNamespace=true` on an `in-cluster` app. `prepare` strips it; the stale error clears after one manual `argocd app sync <parent>` |
+| `argocd CLI is not logged in` | run `argocd login <host> --sso --grpc-web`. Note that `argocd account get-user-info` exits 0 even when logged out |
+| `Not applying '<parent>': fix the child destinations` | see *App-of-Apps children* under `prepare` |
 | children of a parent still land on `in-cluster` | the parent's chart hardcodes `server:`. Fork it to emit `destination.name`, or use the cluster URL `http://cluster-<name>:8001` and verify it |
 
 ## Status
 
-`prepare` and `scan` have been tested against sample fixtures, and `scan_manifests.sh`
-against a live cluster. The interactive phases (`preflight`, `connect`, `migrate-*`) have
-not yet been exercised end to end against a live Akuity instance. Rehearse with
-`DRY_RUN=1` first.
+Exercised end to end on 2026-12-22, phase by phase, moving five Applications (one
+App-of-Apps parent, two children, two generated by an ApplicationSet) from Argo CD v3.6.0 to
+an existing Akuity instance on v3.6.1. No workload was recreated or restarted.
+
+Added after that run, and tested only against its saved source snapshot and with stubs: the
+App-of-Apps child check, pausing source parents, the `argocd` login check and the
+version-aware tracking default.
+
+Not yet exercised live: the one-shot wizard, creating a new instance, custom AppProjects, and
+automatic health polling through the `argocd` CLI. Rehearse with `DRY_RUN=1` first.

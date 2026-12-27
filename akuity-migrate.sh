@@ -30,7 +30,8 @@
 #   WAIT_INTERVAL  seconds between polls         (default 10)
 #
 # Requires: bash 3.2+, kubectl, akuity, jq, yq (mikefarah v4). argocd is optional
-# (needed for per-app sync/health detail on the new instance).
+# (needed for per-app sync/health detail on the new instance); git and helm are
+# optional (used to render App-of-Apps parents and check where children land).
 
 set -u
 
@@ -40,6 +41,7 @@ STATE="$WORK/state.env"
 MAPPING="$WORK/mapping.tsv"      # src_dest <TAB> akuity_cluster <TAB> kube_context
 ROLES="$WORK/roles.tsv"          # app_name <TAB> parent|workload
 APPLIED="$WORK/applied.log"      # kind/name applied to the new instance
+PAUSED="$WORK/paused.tsv"        # source parent <TAB> its original .spec.syncPolicy.automated
 MANIFESTS="$WORK/manifests"
 SOURCE_DIR="$WORK/source"
 WAIT_ATTEMPTS="${WAIT_ATTEMPTS:-30}"
@@ -89,8 +91,16 @@ pick() {  # $1 prompt, rest: options → chosen option on stdout
   done
 }
 
-run() {  # mutating command: echo, honour DRY_RUN
-  say "${B}\$ $*${N}"
+run() {  # mutating command: echo the real, copy-pasteable command, honour DRY_RUN
+  local shown real
+  case "$1" in
+    AK)  real=(akuity "${@:2}" --organization-name "$ORG") ;;
+    SRC) real=(kubectl --context "$SRC_CONTEXT" "${@:2}") ;;
+    ACD) real=(argocd "${@:2}" --server "$ARGOCD_SERVER" --grpc-web) ;;
+    *)   real=("$@") ;;
+  esac
+  printf -v shown '%q ' "${real[@]}"
+  say "${B}\$ ${shown% }${N}"
   if [ "$DRY_RUN" = "1" ]; then say "  (dry-run: skipped)"; return 0; fi
   "$@"
 }
@@ -100,7 +110,7 @@ need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not on PAT
 # ----------------------------------------------------------------- state ----
 load_state() {
   mkdir -p "$WORK" "$SOURCE_DIR" "$MANIFESTS"
-  touch "$MAPPING" "$ROLES" "$APPLIED"
+  touch "$MAPPING" "$ROLES" "$APPLIED" "$PAUSED"
   SRC_CONTEXT=""; SRC_NS="argocd"; SCOPE_KIND="all"; SCOPE_VALUE=""
   ORG=""; INSTANCE=""; ARGOCD_SERVER=""; SRC_VERSION=""
   # shellcheck disable=SC1090
@@ -127,6 +137,11 @@ map_cluster() { awk -F'\t' -v k="$1" '$1==k {print $2; exit}' "$MAPPING"; }
 map_context_for_cluster() { awk -F'\t' -v c="$1" '$2==c {print $3; exit}' "$MAPPING"; }
 role_of() { awk -F'\t' -v a="$1" '$1==a {print $2; exit}' "$ROLES"; }
 applied() { grep -qxF "$1" "$APPLIED"; }
+paused_policy() { awk -F'\t' -v a="$1" '$1==a {print $2; exit}' "$PAUSED"; }
+
+source_version() {
+  SRC -n "$SRC_NS" get deploy argocd-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed -E 's/.*:([^:@]+).*/\1/'
+}
 
 # Normalised destination key: name, else in-cluster for the default server URL, else server.
 JQ_DKEY='def dkey: if ((.name // "") != "") then .name
@@ -229,7 +244,7 @@ cmd_preflight() {
   # --- d/e. instance + version ----------------------------------------------
   hdr "d. Target instance"
   AK argocd instance list >&2 || die "Cannot list instances in org '$ORG'."
-  SRC_VERSION=$(SRC -n "$SRC_NS" get deploy argocd-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed -E 's/.*:([^:@]+).*/\1/')
+  SRC_VERSION=$(source_version)
   say "Source Argo CD version: ${B}${SRC_VERSION:-unknown}${N}"
   INSTANCE=$(ask_required "Instance NAME to migrate onto (existing, or a new name to create)" "$INSTANCE")
   if AK argocd instance get "$INSTANCE" -o json >/dev/null 2>&1; then
@@ -306,15 +321,20 @@ cmd_preflight() {
   ok "Pre-flight complete. State in $WORK"
 }
 
+# `argocd account get-user-info` exits 0 even when the session has expired, so
+# the exit code proves nothing: look for the "Logged In: true" line.
+acd_logged_in() { ACD account get-user-info 2>/dev/null | grep -q '^Logged In: *true'; }
+
 check_argocd_access() {
   local info groups
-  if ! info=$(ACD account get-user-info 2>&1); then
-    say "$info"
+  if ! acd_logged_in; then
+    warn "argocd CLI is not logged in to $ARGOCD_SERVER (no session, or it expired)."
     say "The username/password form needs an Akuity System Account (Settings → System Accounts) WITH a role."
     say "Run yourself:  ${B}argocd login $ARGOCD_SERVER --grpc-web${N}   (or --sso --grpc-web)"
     pause "After logging in"
-    info=$(ACD account get-user-info 2>&1) || { warn "Still no argocd access — falling back to aggregate counts."; ARGOCD_SERVER=""; return; }
+    acd_logged_in || { warn "Still no argocd access — falling back to aggregate counts."; ARGOCD_SERVER=""; return; }
   fi
+  info=$(ACD account get-user-info 2>&1)
   groups=$(printf '%s\n' "$info" | awk -F: '/^Groups/ {gsub(/[ \t]/,"",$2); print $2}')
   if [ -z "$groups" ]; then
     warn "Logged in but 'Groups' is empty: the account has no role, so 'app list' will be EMPTY (not an error)."
@@ -340,15 +360,16 @@ cmd_scan() {
   hdr "Readiness scan"
   local dump="$SOURCE_DIR/dump.yaml"
   {
-    scoped_apps    | jq '{apiVersion:"v1",kind:"List",items:.}' | yq -p json -o yaml '.items[] | split_doc'
+    # runtime fields are dropped: .status repeats the destination and skews the scan
+    scoped_apps    | jq "$JQ_CLEAN"'{apiVersion:"v1",kind:"List",items:map(clean)}' | yq -p json -o yaml '.items[] | split_doc'
     echo "---"
-    scoped_appsets | jq '{apiVersion:"v1",kind:"List",items:.}' | yq -p json -o yaml '.items[] | split_doc'
+    scoped_appsets | jq "$JQ_CLEAN"'{apiVersion:"v1",kind:"List",items:map(clean)}' | yq -p json -o yaml '.items[] | split_doc'
     echo "---"
     yq -p json -o yaml '.items[] | split_doc' "$SOURCE_DIR/appprojects.json"
     echo "---"
     SRC -n "$SRC_NS" get cm argocd-cm -o yaml 2>/dev/null
   } > "$dump"
-  "$SCRIPT_DIR/scan_manifests.sh" "$dump" "$WORK/migration-report.md" >&2
+  ARGOCD_VERSION="${SRC_VERSION:-$(source_version)}" "$SCRIPT_DIR/scan_manifests.sh" "$dump" "$WORK/migration-report.md" >&2
   ok "Report: $WORK/migration-report.md"
 }
 
@@ -357,9 +378,18 @@ cmd_tracking() {
   require_preflight
   hdr "3. Resource tracking on the ORIGINAL instance"
   local m
+  [ -n "$SRC_VERSION" ] || SRC_VERSION=$(source_version)
   m=$(SRC -n "$SRC_NS" get cm argocd-cm -o jsonpath='{.data.application\.resourceTrackingMethod}' 2>/dev/null)
-  say "Current application.resourceTrackingMethod: ${B}${m:-<unset> = label}${N}"
-  case "$m" in annotation) ok "Already annotation — nothing to do."; return 0 ;; esac
+  if [ -z "$m" ]; then  # the default changed from label to annotation in Argo CD v3.0
+    case "$SRC_VERSION" in
+      v[12].*)              m="label"; say "application.resourceTrackingMethod is unset; the default on $SRC_VERSION is ${B}label${N}" ;;
+      v[3-9].*|v[1-9][0-9]*) m="annotation"; say "application.resourceTrackingMethod is unset; the default on $SRC_VERSION is ${B}annotation${N}" ;;
+      *)                    warn "application.resourceTrackingMethod is unset and the source version is unknown (default: annotation on v3+, label before)." ;;
+    esac
+  else
+    say "Current application.resourceTrackingMethod: ${B}$m${N}"
+  fi
+  case "$m" in annotation|annotation+label) ok "Already tracking by annotation — nothing to do."; return 0 ;; esac
   warn "Label tracking causes false OutOfSync diffs once Akuity's annotation-tracked copy takes over."
   confirm "Patch argocd-cm on $SRC_CONTEXT to annotation and restart argocd-server + application-controller?" || { warn "Skipped. Do this before cutover."; return 0; }
   run SRC -n "$SRC_NS" patch cm argocd-cm --type merge -p '{"data":{"application.resourceTrackingMethod":"annotation"}}'
@@ -396,6 +426,7 @@ cmd_connect() {
       run AK argocd cluster create --instance-name "$INSTANCE" ${largs[@]+"${largs[@]}"} "$cl" || { err "cluster create failed"; continue; }
       if [ "$DRY_RUN" = "1" ]; then
         say "\$ akuity argocd cluster get-agent-manifests … $cl | kubectl --context $ctx apply -f -  (dry-run: skipped)"
+        continue   # nothing was registered, so there is no health to wait for
       else
         AK argocd cluster get-agent-manifests --instance-name "$INSTANCE" "$cl" | kubectl --context "$ctx" apply -f - >&2 \
           || { err "agent install failed on $ctx"; continue; }
@@ -411,6 +442,77 @@ cmd_connect() {
   AK argocd cluster list --instance-name "$INSTANCE" >&2
 }
 
+# ==================================================== App-of-Apps rendering ==
+# Render the parent in manifest $1 from Git → YAML on stdout. Non-zero when it
+# cannot be rendered faithfully here (private/multi-source/plugin/jsonnet/…).
+render_parent() {
+  local f="$1" dir repo rev path src rc=1
+  command -v git >/dev/null 2>&1 || return 1
+  src=$(yq -o json -I0 '.spec.source // {}' "$f") || return 1
+  # features not reproduced below → let a human check instead of guessing
+  jq -e '(.repoURL // "") != "" and (.chart // "") == "" and .plugin == null and .kustomize == null
+         and .directory.jsonnet == null and .directory.include == null and .directory.exclude == null
+         and .helm.fileParameters == null
+         and ([.helm.valueFiles[]? | select(startswith("$") or test("^[a-z]+://"))] | length == 0)' <<<"$src" >/dev/null || return 1
+  repo=$(jq -r .repoURL <<<"$src"); rev=$(jq -r '.targetRevision // "HEAD"' <<<"$src"); path=$(jq -r '.path // "."' <<<"$src")
+  case "$rev" in -*) return 1 ;; esac
+  dir=$(mktemp -d) || return 1
+  (
+    export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -oBatchMode=yes"
+    if [ "$rev" = "HEAD" ]; then git clone -q --depth 1 -- "$repo" "$dir/repo"
+    else git clone -q --depth 1 --branch "$rev" -- "$repo" "$dir/repo" \
+      || { rm -rf "$dir/repo"; git clone -q -- "$repo" "$dir/repo" && git -C "$dir/repo" checkout -q "$rev"; }; fi
+    cd "$dir/repo/$path" || exit 1
+    if [ -f Chart.yaml ]; then
+      command -v helm >/dev/null 2>&1 || exit 1
+      args=()
+      while IFS= read -r v; do
+        case "$v" in /*) v="$dir/repo$v" ;; esac
+        args+=(-f "$v")
+      done < <(jq -r '.helm.valueFiles[]?' <<<"$src")
+      jq -r '.helm.values // empty' <<<"$src" > "$dir/values.yaml";          args+=(-f "$dir/values.yaml")
+      jq '.helm.valuesObject // {}' <<<"$src" > "$dir/values-object.json";    args+=(-f "$dir/values-object.json")
+      while IFS= read -r v; do args+=(--set "$v"); done        < <(jq -r '.helm.parameters[]? | select(.forceString != true) | "\(.name)=\(.value)"' <<<"$src")
+      while IFS= read -r v; do args+=(--set-string "$v"); done < <(jq -r '.helm.parameters[]? | select(.forceString == true) | "\(.name)=\(.value)"' <<<"$src")
+      helm template "$(jq -r --arg n "$(yq .metadata.name "$f")" '.helm.releaseName // $n' <<<"$src")" . \
+        --namespace "$(yq '.spec.destination.namespace // "argocd"' "$f")" "${args[@]}"
+    elif [ -f kustomization.yaml ] || [ -f kustomization.yml ] || [ -f Kustomization ]; then
+      kubectl kustomize .
+    else
+      depth=(-maxdepth 1); [ "$(jq -r '.directory.recurse // false' <<<"$src")" = "true" ] && depth=()
+      [ -z "$(find . ${depth[@]+"${depth[@]}"} -name '*.jsonnet' -print -quit)" ] || exit 1
+      find . ${depth[@]+"${depth[@]}"} -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) -exec sh -c 'for x; do echo "---"; cat "$x"; echo; done' sh {} +
+    fi
+  ) 2>/dev/null > "$dir/out.yaml" && cat "$dir/out.yaml" && rc=0
+  rm -rf "$dir"
+  return "$rc"
+}
+
+# Children of parent manifest $1 that would land on the control plane or on a
+# destination that only exists on the source: "name <TAB> destination" lines.
+# Returns 2 when the parent could not be rendered.
+misdirected_children() {
+  local out rows n d
+  out=$(render_parent "$1") || return 2
+  rows=$(yq -o json -I0 '.' <<<"$out" 2>/dev/null) || return 2
+  rows=$(jq -r --argjson map "$(mapping_json)" "$JQ_DKEY"'
+    select(type == "object") | if .kind == "List" then .items[] else . end
+    | select(.kind == "Application" or .kind == "ApplicationSet")
+    | (if .kind == "ApplicationSet" then .spec.template.spec.destination else .spec.destination end // {} | dkey) as $k
+    | select($k == "in-cluster" or ($map[$k] != null and $map[$k] != $k))
+    | "\(.metadata.name)\t\($k)"' <<<"$rows") || return 2
+  while IFS=$'\t' read -r n d; do
+    [ -n "$n" ] || continue
+    [ "$(role_of "$n")" = "parent" ] && continue   # a nested parent belongs on in-cluster
+    printf '%s\t%s\n' "$n" "$d"
+  done <<<"$rows"
+}
+
+child_fix_hint() {  # $1 source destination key
+  local c; c=$(map_cluster "$1")
+  printf 'make the parent emit `name: %s` or `server: http://cluster-%s:8001`' "${c:-<cluster>}" "${c:-<cluster>}"
+}
+
 # ================================================================= prepare ==
 # Writes manifests/<Kind>/<name>.yaml with destinations rewritten + $WORK/prepare-notes.md
 cmd_prepare() {
@@ -418,7 +520,7 @@ cmd_prepare() {
   snapshot_source
   hdr "Preparing migrated manifests"
   mkdir -p "$MANIFESTS/Application" "$MANIFESTS/ApplicationSet" "$MANIFESTS/AppProject"
-  local notes="$WORK/prepare-notes.md" map name dk role hint
+  local notes="$WORK/prepare-notes.md" map name dk role hint paused bad rc n d
   map=$(mapping_json)
   printf '# Prepare notes\n\n' > "$notes"
 
@@ -444,9 +546,12 @@ cmd_prepare() {
       printf '%s\t%s\n' "$name" "$role" >> "$ROLES"
     fi
 
-    jq --argjson map "$map" --arg role "$role" "$JQ_DKEY $JQ_CLEAN"'
+    # a parent this script paused on the source keeps its auto-sync on Akuity
+    paused=$(paused_policy "$name")
+    jq --argjson map "$map" --arg role "$role" --argjson paused "${paused:-null}" "$JQ_DKEY $JQ_CLEAN"'
       clean
       | del(.metadata.ownerReferences)
+      | if $paused then .spec.syncPolicy.automated = $paused else . end
       | (.spec.destination | dkey) as $k
       | if $role == "parent" then
           .spec.destination = {name: "in-cluster", namespace: "argocd"}
@@ -460,6 +565,18 @@ cmd_prepare() {
       printf -- '- `%s`: App-of-Apps parent, kept on `in-cluster`/`argocd`, `CreateNamespace=true` stripped. **Children it renders must target a real cluster** — fix at the Helm/Kustomize layer; check the chart supports `destination.name` (many hardcode `server:`; Akuity URL is `http://cluster-<name>:8001`, verify it).\n' "$name" >> "$notes"
       jq -e 'tostring | test("in-cluster|kubernetes\\.default\\.svc")' <<<"$(jq '.spec.source.helm // .spec.source.kustomize // {}' <<<"$app")" >/dev/null \
         && printf -- '  - 🔴 its inline values/patches still reference `in-cluster` — that is the CHILD destination.\n' >> "$notes"
+      say "Rendering '$name' to check where its children land…"
+      bad=$(misdirected_children "$MANIFESTS/Application/$name.yaml"); rc=$?
+      if [ "$rc" -eq 2 ]; then
+        printf -- '  - ⚠️ could not be rendered here — check by hand where its children land.\n' >> "$notes"
+      elif [ -n "$bad" ]; then
+        while IFS=$'\t' read -r n d; do
+          printf -- '  - 🔴 child `%s` would be sent to `%s` — %s in `%s`.\n' "$n" "$d" "$(child_fix_hint "$d")" "$MANIFESTS/Application/$name.yaml" >> "$notes"
+        done <<<"$bad"
+        printf -- '  - `migrate-app %s` refuses to run until this is fixed. Re-running `prepare` overwrites manual edits.\n' "$name" >> "$notes"
+      else
+        printf -- '  - ✅ rendered: no child targets the control plane or an unmapped source destination.\n' >> "$notes"
+      fi
     elif [ -z "$(map_cluster "$dk")" ]; then
       printf -- '- 🔴 `%s`: destination `%s` is not in the mapping — left unchanged.\n' "$name" "$dk" >> "$notes"
     fi
@@ -537,6 +654,11 @@ ensure_project() {  # apply the app's AppProject first if we prepared one
 
 wait_app_healthy() {  # $1 app, $2 role
   local i s
+  if [ "$DRY_RUN" = "1" ]; then say "  (dry-run: '$1' was not applied, skipping the health check)"; return 0; fi
+  if [ -n "$ARGOCD_SERVER" ] && ! acd_logged_in; then
+    warn "The argocd session for $ARGOCD_SERVER has expired — not polling."
+    ARGOCD_SERVER=""
+  fi
   if [ -z "$ARGOCD_SERVER" ]; then
     warn "No argocd CLI access — only aggregate counts are available (a stuck app shows as a count, never a reason)."
     cmd_status
@@ -576,6 +698,51 @@ verify_live_resources() {  # $1 resources file, $2 kube-context
   return "$missing"
 }
 
+# Applying a parent whose children point at the control plane undoes their
+# migration within seconds (self-heal), so this is a hard stop.
+check_parent_children() {  # $1 name, $2 manifest
+  local bad rc n d
+  say "Rendering '$1' to check where its children land…"
+  bad=$(misdirected_children "$2"); rc=$?
+  if [ "$rc" -eq 2 ]; then
+    warn "Could not render '$1' here. On the source its children target:"
+    jq -r --arg p "$1" "$JQ_DKEY"'
+      ([.items[] | select(.metadata.name == $p) | .status.resources[]? | select(.kind == "Application") | .name]) as $kids
+      | .items[] | select(.metadata.name as $n | $kids | index($n)) | "    \(.metadata.name) → \(.spec.destination | dkey)"' "$SOURCE_DIR/applications.json" >&2
+    confirm "Have you verified that $2 sends every child to a real Akuity cluster, not in-cluster?"
+    return
+  fi
+  [ -n "$bad" ] || { ok "No child targets the control plane or an unmapped source destination"; return 0; }
+  while IFS=$'\t' read -r n d; do err "  child '$n' would be sent to '$d' — $(child_fix_hint "$d")"; done <<<"$bad"
+  return 1
+}
+
+source_parent_of() {  # $1 kind, $2 name → name of the source Application tracking it
+  SRC get "$1" "$2" -n "$SRC_NS" -o json 2>/dev/null | jq -r '
+    ((.metadata.annotations["argocd.argoproj.io/tracking-id"] // "") | split(":")[0] // "") as $a
+    | if $a != "" then $a else (.metadata.labels["app.kubernetes.io/instance"] // "") end'
+}
+
+# An auto-syncing source parent recreates whatever we delete from under it.
+# Pauses it (and any auto-syncing ancestors first, or they would revert that).
+pause_source_parent() {  # $1 kind, $2 name, $3 recursion depth
+  local p j auto depth="${3:-0}"
+  p=$(source_parent_of "$1" "$2")
+  [ -n "$p" ] && [ "$p" != "$2" ] && [ "$depth" -lt 5 ] || return 0
+  j=$(SRC get application "$p" -n "$SRC_NS" -o json 2>/dev/null) || return 0   # already retired, or not an Application
+  auto=$(jq -c '.spec.syncPolicy.automated // empty | select(.enabled != false)' <<<"$j")
+  [ -n "$auto" ] || return 0
+  warn "Source parent '$p' auto-syncs and would recreate '$2' after it is deleted."
+  if jq -e '.metadata.ownerReferences[]? | select(.kind=="ApplicationSet")' <<<"$j" >/dev/null; then
+    warn "'$p' is generated by an ApplicationSet, which would revert a pause. Pause auto-sync in that ApplicationSet yourself."
+    confirm "Is auto-sync of '$p' already dealt with?"; return
+  fi
+  confirm "Pause auto-sync on source parent '$p'? (it is restored in the manifest applied to Akuity)" || return 1
+  pause_source_parent application "$p" "$((depth + 1))" || return 1
+  if [ "$DRY_RUN" != "1" ] && [ -z "$(paused_policy "$p")" ]; then printf '%s\t%s\n' "$p" "$auto" >> "$PAUSED"; fi
+  run SRC -n "$SRC_NS" patch application "$p" --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}' || die "could not pause '$p'"
+}
+
 cmd_migrate_app() {
   require_preflight
   local name="${1:-}" f role cl ctx proj res
@@ -595,12 +762,10 @@ cmd_migrate_app() {
     cluster_healthy "$cl" || { err "Target cluster '$cl' is not Healthy."; confirm "Continue anyway?" || return 1; }
   fi
 
-  # a source App-of-Apps parent with auto-sync may recreate a child we delete
-  local tid
-  tid=$(SRC get application "$name" -n "$SRC_NS" -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{.metadata.labels.app\.kubernetes\.io/instance}' 2>/dev/null)
-  [ -n "$tid" ] && warn "Tracked by parent '${tid%%:*}' on the source. If that parent auto-syncs it may recreate '$name' there — disable its auto-sync/prune first."
-
   cat "$f" >&2
+  if [ "$role" = "parent" ]; then
+    check_parent_children "$name" "$f" || die "Not applying '$name': fix the child destinations in $f, then re-run."
+  fi
   proj=$(yq '.spec.project' "$f")
   [ "$proj" != "default" ] && ensure_project "$proj"
   confirm "Apply '$name' to instance '$INSTANCE' (no --prune)? Both instances will watch the same resources." || return 1
@@ -619,6 +784,7 @@ cmd_migrate_app() {
   fi
   say "$(wc -l < "$res" | tr -d ' ') live resources recorded in $res"
   confirm "Delete Application '$name' from $SRC_CONTEXT WITHOUT deleting its resources?" || { warn "Left on source; both sides active."; return 0; }
+  pause_source_parent application "$name" || { warn "Left on source (its parent would recreate it); both sides active."; return 0; }
   if SRC get application "$name" -n "$SRC_NS" -o jsonpath='{.metadata.finalizers}' | grep -q 'resources-finalizer'; then
     warn "Carries resources-finalizer.argocd.argoproj.io — a plain delete would CASCADE. Stripping it."
     run SRC -n "$SRC_NS" patch application "$name" --type merge -p '{"metadata":{"finalizers":null}}' || die "could not strip finalizer"
@@ -669,6 +835,7 @@ cmd_retire_appset() {
   [ -n "$ctx" ] || ctx=$(ask_required "kube-context where its workloads run")
   say "Generated Applications: $(echo $kids)"
   confirm "Proceed?" || return 1
+  pause_source_parent applicationset "$name" || { warn "Left on source (its parent would recreate it); both sides active."; return 1; }
 
   run SRC -n "$SRC_NS" delete applicationset "$name" --cascade=orphan || die "orphan delete failed"
   [ "$DRY_RUN" = "1" ] || { sleep 3; verify_live_resources "$WORK/resources-appset-$name.txt" "$ctx" || die "Workloads missing after orphaning."; }
@@ -701,7 +868,7 @@ cmd_wizard() {
   pause "Review $MANIFESTS and $WORK/prepare-notes.md"
 
   hdr "Migration plan — one cluster at a time, lowest impact first"
-  local clusters=() c next
+  local clusters=() c next rehearsed="|"   # rehearsed: apps done in this dry run
   while IFS= read -r c; do clusters+=("$c"); done < <(cut -f2 "$MAPPING" | sort -u)
   while [ "${#clusters[@]}" -gt 0 ]; do
     c=$(pick "Next cluster (lowest-impact first)" "${clusters[@]}" "stop here")
@@ -713,6 +880,7 @@ cmd_wizard() {
         [ -f "$f" ] || continue
         next=$(basename "$f" .yaml)
         applied "Application/$next" && continue
+        case "$rehearsed" in *"|$next|"*) continue ;; esac
         [ "$(role_of "$next")" = "parent" ] && continue
         [ "$(yq '.spec.destination.name' "$f")" = "$c" ] && todo+=("$next")
       done
@@ -720,6 +888,7 @@ cmd_wizard() {
       next=$(pick "Next app on '$c' (ONE at a time, lowest impact first)" "${todo[@]}" "done with this cluster")
       [ "$next" = "done with this cluster" ] && break
       ( cmd_migrate_app "$next" ) || { err "Stopped on '$next'. Fix it, then re-run: $0 wizard (state is kept)."; exit 1; }
+      [ "$DRY_RUN" = "1" ] && rehearsed="$rehearsed$next|"
     done
     local rest=() x
     for x in "${clusters[@]}"; do [ "$x" = "$c" ] || rest+=("$x"); done
@@ -746,7 +915,7 @@ cmd_wizard() {
   say "If you granted the argocd account role:admin for the migration, remove it now."
 }
 
-usage() { sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ==================================================================== main ==
 main() {
